@@ -130,7 +130,7 @@ enyo.kind({
 		{name: "loginDialog", kind: "AcceptCancelPopup", onResponse: "loginResponse", onClose: "closeLogin", components: [
 			{name: "loginMessage", className: "browser-dialog-body enyo-text-body "},
 			{name: "userInput", kind: "Input", spellcheck: false, autocorrect: false, autoCapitalize: "lowercase", hint: $L("Username...")},
-			{name: "passwordInput", kind: "PasswordInput", hint: $L("Password...")}
+			{name: "passwordInput", kind: "PasswordInput", revealable: true, hint: $L("Password...")}
 		]},
 		{name: "sslDialog", kind: "Popup", onClose: "sslConfirmResponse", components: [
 			{name: "sslConfirmMessage", className: "browser-dialog-body enyo-text-body "},
@@ -629,6 +629,10 @@ enyo.kind({
 	closeLogin: function() {
 		this.$.userInput.forceBlur();
 		this.$.passwordInput.forceBlur();
+		// Mask it again for the next prompt; an older Enyo has no setRevealed.
+		if (this.$.passwordInput.setRevealed) {
+			this.$.passwordInput.setRevealed(false);
+		}
 	},
 	openContextMenu: function(inSender, inEvent, inTapInfo) {
 		// inTapInfo is the engine hit-test at the long-press point
