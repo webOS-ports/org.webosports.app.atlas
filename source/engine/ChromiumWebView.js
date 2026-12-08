@@ -112,6 +112,9 @@ enyo.kind({
         } catch (e) {}
         this.pageView = null;
         this.pageContents = null;
+        this._goneAt = 0;
+        this._goneUrl = "";
+        this._goneLoading = false;
         this._videoPlaying = false;
         if (this._fullscreen) { this.setPageFullscreen(false); }
         else if (window.AtlasPlayback) { window.AtlasPlayback.update(); }
@@ -221,7 +224,16 @@ enyo.kind({
         if (!hidden) { this.scheduleBoundsSync(); }
     },
     /* Foreground/background a whole tab (see TabLayer.js). Hiding alone would leave the page live and
-     * costing memory, so a backgrounded view also suspends its DOM and media. */
+     * costing memory, so a background tab is DISCARDED: pageContents.deactivate() does not suspend
+     * anything, it destroys the tab's WebContents and with it the renderer
+     * (PageContents::Deactivate, web_contents_.reset()). activate() builds a new one and reloads the
+     * last committed URL. That is what keeps several tabs alive on a phone-class device, at the
+     * cost of a reload when the tab comes back.
+     *
+     * The page is not suspended before it is discarded. The engine calls deactivating a suspended
+     * page a crash ("Workaround to fix crash caused by deactivate suspended page") and resumes it
+     * again first, so a suspendDOM() here only sent the renderer two messages for nothing. Media is
+     * still stopped first, so the sound ends the moment the tab goes, not when the renderer does. */
     setEngineActive: function (active) {
         var pc = this.pageContents;
         this._engineActive = !!active;
@@ -230,7 +242,8 @@ enyo.kind({
             if (window.AtlasPlayback) { setTimeout(window.AtlasPlayback.update, 0); }
             if (!pc) { return; }
             if (active) {
-                pc.resumeDOM(); pc.resumeMedia(); pc.activate();
+                // activate() first: a discarded tab has no WebContents to resume until it is rebuilt.
+                pc.activate(); pc.resumeDOM(); pc.resumeMedia();
                 var shellWin = window.shell && window.shell.shellWindow;
                 if (shellWin && this.pageView) { shellWin.pageView.bringToFront(this.pageView); }
                 this._bounds = "";              // force a re-push; layout may have moved while hidden
@@ -239,7 +252,7 @@ enyo.kind({
                 // from the UI page, which makes Atlas's address bar impossible to type in. Chromium
                 // focuses the page itself when the user taps it.
             } else {
-                pc.suspendMedia(); pc.suspendDOM(); pc.deactivate();
+                pc.suspendMedia(); pc.deactivate();
             }
         } catch (e) {}
     },
@@ -249,10 +262,21 @@ enyo.kind({
     // ---------------------------------------------------------------------------------------------
     wireEvents: function () {
         var pc = this.pageContents, self = this;
-        function on(name, fn) { try { pc.on(name, fn); } catch (e) {} }
+        /* Only the CURRENT page may speak for this view. A page view that was torn down (a closed
+         * tab) can still deliver a late event, and every handler here writes to this view's state or
+         * raises Atlas events: a stray "close" would put up an error dialog for a tab that is gone. */
+        function on(name, fn) {
+            try {
+                pc.on(name, function () {
+                    if (self.pageContents !== pc) { return; }
+                    return fn.apply(this, arguments);
+                });
+            } catch (e) {}
+        }
 
         on("dom-ready", function () { self.installInputBridge(); });
         on("did-start-loading", function () {
+            if (self._goneLoading) { return; }       // Atlas's own page; see showGonePage
             self.loading = true;
             /* Deliberately NOT clearing the favicon here. did-start-loading fires for sub-frame loads
              * too - ad and tracker frames keep firing it long after the page itself is up - and each
@@ -267,15 +291,17 @@ enyo.kind({
          * webruntime really did emit it — a name nothing emits simply never fires. The payload has
          * varied by release, so accept a bare number, {progress}, or an event-ish object, and normalise
          * to 0-100. */
-        var onProgress = function (ev) { self.doLoadProgress(self.readProgress(ev)); };
+        var onProgress = function (ev) { if (!self._goneLoading) { self.doLoadProgress(self.readProgress(ev)); } };
         on("load-progress-changed", onProgress);
         on("laod-progress-changed", onProgress);
         on("did-stop-loading", function () {
+            if (self._goneLoading) { self._goneLoading = false; return; }
             self.loading = false;
             self.refreshNavState();
             self.doLoadStopped();
         });
         on("did-finish-load", function () {
+            if (self._goneLoading) { return; }
             self.loading = false;
             self.refreshNavState();
             self.doLoadProgress(100);
@@ -283,10 +309,18 @@ enyo.kind({
             self.pushTitle();
         });
         on("page-title-updated", function (a) {
+            if (self._goneUrl) { return; }           // Atlas's own page: the title is not the site's
             self.title = self.readString(a) || self.title;
             self.pushTitle();
         });
         on("did-finish-navigation", function (navUrl) {
+            /* The event carries the url that just committed (DoEmit(kDidFinishNavigation, url), main
+             * frame only). Prefer it over the pageContents url property, which reports about:blank for
+             * a suspended tab and sometimes an ad frame's url for a live one. */
+            var committed = self.readString(navUrl) || "";
+            // Atlas's own page for a page that keeps dying (showGonePage) is no page of the site's:
+            // not for the address bar, the history, or the re-issue below.
+            if (self.isGonePage(committed)) { return; }
             self.refreshNavState();
             // Only a non-error commit gets here (an error page arrives as did-fail-load), so the
             // tab is showing a real page again: Retry worked, or the user went back.
@@ -294,10 +328,6 @@ enyo.kind({
                 self._loadError = false;
                 self.doErrorCleared();
             }
-            /* The event carries the url that just committed (DoEmit(kDidFinishNavigation, url), main
-             * frame only). Prefer it over the pageContents url property, which reports about:blank for
-             * a suspended tab and sometimes an ad frame's url for a live one. */
-            var committed = self.readString(navUrl) || "";
             var u = committed || self.currentUrl();
             /* A newly created page view starts at about:blank, and that navigation can complete AFTER
              * our loadURL — clobbering the requested URL in Atlas's address bar and tab label, or even
@@ -318,6 +348,7 @@ enyo.kind({
             if (!self.isBlank(u)) {
                 self._navigated = true;
                 self.committedUrl = u;       // what this view is REALLY showing; see onFavicons
+                self._goneUrl = "";          // a real page again, after showGonePage
             }
             if (u && u !== self.url) {
                 // NOT doUrlRedirected: BrowserApp maps that event to openResource, which asks the
@@ -382,6 +413,10 @@ enyo.kind({
          * note it; Chromium recovers on its own or the user closes the tab. */
         on("unresponsive", function () { self.log("[Atlas] renderer unresponsive: " + self.url); });
         on("responsive", function () { self.log("[Atlas] renderer responsive again: " + self.url); });
+        /* The page's renderer is gone: crashed, killed, or out of memory. browser_shell says so with
+         * "exit" and the reason as text (PageContents::PrimaryMainFrameRenderProcessGone). See
+         * onRenderProcessGone. */
+        on("exit", function (reason) { self.onRenderProcessGone(reason); });
         on("dialog", function (messageType, messageText, controller, defaultPromptText) {
             self.onEngineDialog(messageType, messageText, controller, defaultPromptText);
         });
@@ -453,6 +488,89 @@ enyo.kind({
         try { if (this.pageContents && this.pageContents.exitFullscreen) { this.pageContents.exitFullscreen(); } } catch (e) {}
         this.setPageFullscreen(false);
         return true;
+    },
+
+    /* A page view whose renderer has died stays on screen but is dead: it paints nothing more, runs
+     * nothing and loads nothing until it is told to. Atlas never listened for this, so the tab just
+     * stayed white or frozen until Atlas was restarted, which is what a user calls a crash. The
+     * renderer can die from a page needing more memory than the engine allows it, a fault in the
+     * page's video decoding, or the system killing it.
+     *
+     * Worse, the rest of Atlas freezes with it: after a page view's renderer dies, the Atlas window
+     * presents no new frame until a visible page view paints one. The screen keeps the dead page,
+     * and nothing Atlas draws shows (measured on the a3-2015: a marker added to Atlas's own DOM never
+     * appeared, the load-error panel included). Loading a page into the dead view ends it, every time
+     * it was tried; hiding the view, or replacing it with a hidden one behind the panel, did not.
+     *
+     * So the first time, the page is quietly loaded again, as other browsers do for a tab killed in
+     * the background. If it dies again within PAGE_GONE_WINDOW_MS it would only keep dying, so the
+     * dead view is given Atlas's own page saying so instead, with a link to try again. */
+    PAGE_GONE_WINDOW_MS: 60000,
+    // LoadErrorView's code for the words on that page: outside net/base/net_error_list.h.
+    PAGE_GONE: -10000,
+    // In the page Atlas loads, so its data: URL can be told from anything a site loads.
+    PAGE_GONE_MARK: "atlas-page-gone",
+    onRenderProcessGone: function (reason) {
+        if (!this.pageContents) { return; }        // torn down on purpose (teardownPageView)
+        var why = this.readString(reason) || String(reason || "") || "unexpected";
+        enyo.warn("[Atlas] page renderer gone (" + why + "): " + (this.url || ""));
+        this.loading = false;
+        this._videoPlaying = false;                  // its players went with it
+        if (this._fullscreen) { this.setPageFullscreen(false); }
+        else if (window.AtlasPlayback) { window.AtlasPlayback.update(); }
+        var now = Date.now();
+        var again = !!this._goneAt && (now - this._goneAt) < this.PAGE_GONE_WINDOW_MS;
+        this._goneAt = now;
+        if (again) { this.showGonePage(why); }
+        else { this.reloadGonePage(); }
+    },
+    /* Reload() on a WebContents whose renderer died builds a new renderer and loads the page again.
+     * A page that died before anything committed has nothing to reload, so it is loaded afresh. */
+    reloadGonePage: function () {
+        var pc = this.pageContents;
+        if (!pc) { return; }
+        try {
+            if (this._goneUrl) { this.loadUrl(this._goneUrl); }   // Atlas's own page is up: not that
+            else if (this._navigated) { pc.reload(); }
+            else if (this.requestedUrl) { pc.loadURL(this.requestedUrl); }
+        } catch (e) {}
+    },
+    showGonePage: function (why) {
+        var url = this._goneUrl || this.requestedUrl || this.url || "";
+        this._goneUrl = url;                         // until a real page commits; see did-finish-navigation
+        this._goneLoading = true;                    // its load events are not the site's
+        try { this.pageContents.loadURL(this.gonePageUrl(url, why)); } catch (e) {}
+    },
+    isGonePage: function (u) {
+        return /^data:/i.test(u || "") && String(u).indexOf(this.PAGE_GONE_MARK) >= 0;
+    },
+    /* The words are LoadErrorView's (describe, PAGE_GONE), so this page and the load-error panel
+     * speak alike; the look follows the panel's (css/browser.css .atlas-load-error). Try Again is a
+     * plain link, so it works without any channel back to Atlas. */
+    gonePageUrl: function (url, why) {
+        var lev = window.LoadErrorView && window.LoadErrorView.prototype;
+        var d = (lev && lev.describe) ? lev.describe.call(lev, this.PAGE_GONE, url, why) :
+            { title: $L("This Page Stopped Working"), message: "", hint: "" };
+        var esc = function (t) {
+            return String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+        };
+        var retry = /^(https?|ftp|file):/i.test(url) ?
+            '<a href="' + esc(url) + '">' + esc($L("Try Again")) + "</a>" : "";
+        var html = '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+            '<meta name="' + this.PAGE_GONE_MARK + '" content="1">' +
+            '<meta name="viewport" content="width=device-width">' +
+            "<title>" + esc(d.title) + "</title><style>" +
+            "body{margin:0;background:#d8d8d8;font-family:Prelude,sans-serif;color:#4c4c4c}" +
+            "div{max-width:600px;margin:0 auto;padding:16px 12px}" +
+            "h1{font-size:24px;margin:8px 4px 6px;text-shadow:#f2f2f2 0 1px 0}" +
+            "p{margin:8px 4px;font-size:18px;word-wrap:break-word}" +
+            "a{display:block;margin:16px 4px;padding:12px;border-radius:8px;background:#4a7bb6;" +
+            "color:#fff;text-align:center;text-decoration:none;font-size:20px}" +
+            "</style></head><body><div><h1>" + esc(d.title) + "</h1>" +
+            "<p>" + esc(d.message) + "</p>" + (d.hint ? "<p>" + esc(d.hint) + "</p>" : "") +
+            retry + "</div></body></html>";
+        return "data:text/html;charset=utf-8," + encodeURIComponent(html);
     },
 
     /* Pick the largest advertised icon and hand it to Atlas as an absolute URL. */
@@ -806,7 +924,7 @@ enyo.kind({
      * The bridge only ever runs in the main frame, so this is authoritative. */
     onPageUrl: function (msg) {
         var href = msg && msg.href;
-        if (!href || this.isBlank(href)) { return; }
+        if (!href || this.isBlank(href) || this.isGonePage(href)) { return; }
         this.url = href;
         if (msg.title) { this.title = msg.title; }
         this.refreshNavState();
@@ -968,7 +1086,8 @@ enyo.kind({
         var a = inArgs || [];
         var pc = this.pageContents;
         switch (inMethod) {
-        case "reloadPage":      try { pc && pc.reload(); } catch (e) {} break;
+        // On Atlas's page for a page that kept dying, reloading means trying that page again.
+        case "reloadPage":      if (this._goneUrl) { this.loadUrl(this._goneUrl); } else { try { pc && pc.reload(); } catch (e) {} } break;
         case "stopLoad":        try { pc && pc.stop(); } catch (e) {} break;
         case "goBack":          try { pc && pc.goBack(); } catch (e) {} break;
         case "goForward":       try { pc && pc.goForward(); } catch (e) {} break;
@@ -985,8 +1104,16 @@ enyo.kind({
         case "acceptDialog":    this.answerDialog(true, a); break;
         case "cancelDialog":    this.answerDialog(false, a); break;
         case "sendDialogResponse": this.answerDialog(!!a[0], []); break;
+        /* Atlas sends these when the card goes to the background or the screen turns off
+         * (windowDeactivatedHandler), and when the page leaves the screen for another of Atlas's own
+         * views (browserHidden). Both mean "pause", as they did on the WPE engine. This used to end
+         * in pageContents.deactivate(), which does not pause: it DESTROYS the page (see
+         * setEngineActive). Every card switch and every screen-off threw away the page being read, a
+         * playing video included, and built it again on return, and the tab layer's own pane
+         * transitions sent it to the tab that had just been opened. activate() stays on the way back:
+         * it rebuilds a tab that WAS discarded and does nothing to a live one. */
         case "activate":        try { pc && pc.activate(); pc && pc.resumeDOM(); pc && pc.resumeMedia(); } catch (e) {} break;
-        case "deactivate":      try { pc && pc.suspendMedia(); pc && pc.suspendDOM(); pc && pc.deactivate(); } catch (e) {} break;
+        case "deactivate":      try { pc && pc.suspendMedia(); pc && pc.suspendDOM(); } catch (e) {} break;
         case "disconnectBrowserServer": this.teardownPageView(); break;
         /* No engine call needed: the popup decision is made in our own newwindow handler. */
         case "setBlockPopups":  this.blockPopups = !!a[0]; break;
