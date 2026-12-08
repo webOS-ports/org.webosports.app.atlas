@@ -210,7 +210,11 @@ enyo.kind({
 	},
 	showingChanged: function() {
 		this.inherited(arguments);
-		if (!this.showing) {
+		/* No actionbar: this view was destroyed (a closed tab) while the Pane was still transitioning
+		 * out of it, and the Pane hides it when the transition ends. Throwing here stopped that
+		 * transition halfway, before it showed the view coming IN, so the tab taken to was left
+		 * hidden. */
+		if (!this.showing && this.$.actionbar) {
 			this.$.actionbar.forceBlur();
 		}
 	},

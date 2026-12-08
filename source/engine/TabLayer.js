@@ -141,6 +141,36 @@ enyo.kind({
         };
     };
 
+    /* Every tab is a clone of the "browser" view config, so every tab carries its onShow/onHide:
+     * browserShown and browserHidden. Both act on this.$.browser, the ACTIVE tab, not on the view that
+     * was shown or hidden, and the Pane cannot say which one that was (it dispatches with itself as
+     * sender). Between two tabs that goes wrong: by the time the pane hides the old tab,
+     * atlasSelectIndex has already pointed this.$.browser at the new one, so the new tab was the one
+     * deactivated. Opening a tab paused it a few milliseconds after it began loading (measured on
+     * the a3-2015: deactivate at +7 ms, activate again at +390 ms).
+     *
+     * Which tab runs is atlasSelectIndex's business (atlasSetTabActive), so a transition from one
+     * tab to another is left alone here. The Pane has already moved on when it calls onHide
+     * (pane.view is the incoming view) and not yet when it calls onShow (pane.lastView is the
+     * outgoing one), which is how a tab-to-tab transition is recognised. */
+    var isTabName = function (n) { return n === "browser" || String(n).indexOf(TAB_PREFIX) === 0; };
+    var tabToTab = function (from, to) { return !!from && !!to && isTabName(from.name) && isTabName(to.name); };
+    var origHidden = proto.browserHidden;
+    proto.browserHidden = function () {
+        var pane = this.$.pane;
+        if (pane && tabToTab(pane.lastView, pane.view)) { return; }
+        return origHidden.apply(this, arguments);
+    };
+    var origShown = proto.browserShown;
+    proto.browserShown = function () {
+        var pane = this.$.pane;
+        if (pane && tabToTab(pane.lastView, pane.view)) {
+            enyo.keyboard.setResizesWindow(false);        // the one part of browserShown that still applies
+            return;
+        }
+        return origShown.apply(this, arguments);
+    };
+
     proto.atlasView = function (tab) {
         if (!tab) { return null; }
         if (tab.view) { return tab.view; }
@@ -256,15 +286,34 @@ enyo.kind({
         var tabs = this.atlasTabs || [];
         if (inIndex < 0 || inIndex >= tabs.length) { return true; }
         var tab = tabs[inIndex];
+        // Resolve before removing: tab 0 may never have been resolved, and only resolves by name
+        // while it is still the active entry. An unresolved view was never destroyed, so its page
+        // view kept running, video and all.
+        var view = this.atlasView(tab);
+        if (!view && tab && tab.name && this.$.pane) {
+            // Not resolvable through this.$ (tab 0 while another tab is active): the pane knows it.
+            var list = this.$.pane.getViewList();
+            for (var i = 0; i < list.length; i++) { if (list[i].name === tab.name) { view = list[i]; break; } }
+        }
+        var wasActive = (inIndex === (this.atlasActive || 0));
         tabs.splice(inIndex, 1);
-        try { tab.view.destroy(); } catch (e) {}          // WebView.destroy tears the page view down
+        // Select the tab that takes its place BEFORE destroying this one, so this.$.browser never
+        // points at a destroyed view. The Pane may still finish a transition out of it later; see
+        // Browser.showingChanged.
         if (!tabs.length) {
             // Last tab closed: keep the app alive on the start page, the way closing the last card
             // would have left you at the launcher.
             this.atlasOpenTab({});
-            return true;
+        } else if (wasActive) {
+            this.atlasSelectIndex(Math.min(inIndex, tabs.length - 1));
+        } else {
+            /* A background tab: the page being read stays. This used to select the closed tab's
+             * neighbour instead, so closing any other tab swapped the page on screen for a different
+             * one. */
+            if (this.atlasActive > inIndex) { this.atlasActive--; }
+            this.atlasUpdateStrip();
         }
-        this.atlasSelectIndex(Math.min(inIndex, tabs.length - 1));
+        try { if (view) { view.destroy(); } } catch (e) {}   // WebView.destroy tears the page view down
         return true;
     };
 

@@ -10,7 +10,11 @@
  * test/load-error.test.js can check it without a UI.
  *
  * The WPE host reports its own error codes (positive) and keeps the old dialog; this panel only
- * handles Chromium's net:: codes, which are negative. */
+ * handles Chromium's net:: codes, which are negative.
+ *
+ * describe() also has the words for PAGE_GONE, a page whose renderer died and died again on the
+ * reload. That one is not shown in this panel but in a page of Atlas's own loaded into the tab
+ * (ChromiumWebView.showGonePage), which reads them from here so the two speak alike. */
 enyo.kind({
 	name: "LoadErrorView",
 	kind: enyo.VFlexBox,
@@ -76,13 +80,18 @@ enyo.kind({
 	 * PROXY_CERTIFICATE_INVALID, INSECURE_RESPONSE. */
 	tlsErrors: [-107, -110, -113, -114, -117, -123, -125, -126, -134, -135, -136, -501],
 
+	// Same value as ChromiumWebView's PAGE_GONE: outside net/base/net_error_list.h.
+	PAGE_GONE: -10000,
+
 	hostOf: function(inUrl) {
 		var m = /^[a-z][a-z0-9+.\-]*:\/\/(?:[^@\/?#]*@)?(\[[^\]]*\]|[^:\/?#]*)/i.exec(inUrl || "");
 		return (m && m[1]) || "";
 	},
 
-	/* -> {title, message, hint, settingsCaption, settingsAppId}. Codes are net/base/net_error_list.h. */
-	describe: function(inCode, inUrl) {
+	/* -> {title, message, hint, settingsCaption, settingsAppId}. Codes are net/base/net_error_list.h,
+	 * plus PAGE_GONE, for which inReason is the engine's termination status ("crashed", "oom",
+	 * "killed", "abnormal", ...). */
+	describe: function(inCode, inUrl, inReason) {
 		var host = this.hostOf(inUrl);
 		var site = host || $L("the site");
 		var wifi = {caption: $L("Wi-Fi Settings"), app: "org.webosports.app.settings.wifi"};
@@ -91,6 +100,17 @@ enyo.kind({
 		var code = parseInt(inCode, 10);
 
 		switch (code) {
+		case this.PAGE_GONE:
+			// "oom" is the engine's own word. "killed" is a SIGKILL, which on a phone usually comes
+			// from the kernel freeing memory, but not always. Anything else gets no guess at the cause.
+			d = [$L("This Page Stopped Working"),
+				enyo.macroize($L("{$site} stopped working twice in a row, so Atlas did not reload it again."), {site: site}),
+				inReason === "oom" ?
+					$L("It ran out of memory. Closing other tabs, especially ones with video, may help.") :
+				inReason === "killed" ?
+					$L("The system stopped it, probably to free memory. Closing other tabs, especially ones with video, may help.") :
+					$L("Try again. If it keeps happening, the page may not work in Atlas.")];
+			break;
 		case -106: // INTERNET_DISCONNECTED
 			d = [$L("No Internet Connection"),
 				$L("This device is not connected to a network."),
