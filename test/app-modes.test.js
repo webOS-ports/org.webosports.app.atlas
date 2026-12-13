@@ -426,12 +426,12 @@ test("Full Screen hides the toolbars for pages only, and pushes the page's bound
 	setPane("browser");
 	app.browserShown();
 	assert.strictEqual(root.className, "atlas-chromeless");
-	app.atlasEdgePull(views[0].$.view);
-	assert.strictEqual(root.className, "", "pulling the top edge down leaves Full Screen");
+	app.atlasShowToolbars();
+	assert.strictEqual(root.className, "", "the menu's Exit Full Screen");
 	assert.strictEqual(app.atlasUserFullscreen, false);
 });
 
-test("a web app's tab is chromeless within its scope only, and the edge pull shows the toolbars", () => {
+test("a web app's tab is chromeless within its scope only, and Show Toolbars shows them", () => {
 	const app0 = { id: "https://app.example/", scope: "https://app.example/inbox/", display: "standalone" };
 	const { app, root, views } = chromelessApp({ tabs: [
 		{ url: "https://app.example/inbox/1", tab: { webApp: app0 } },
@@ -449,11 +449,39 @@ test("a web app's tab is chromeless within its scope only, and the edge pull sho
 	assert.strictEqual(root.className, "", "an ordinary tab");
 	app.atlasSelectIndex(0);
 	assert.strictEqual(root.className, "atlas-chromeless");
-	app.atlasEdgePull(views[1].$.view);
-	assert.strictEqual(root.className, "atlas-chromeless", "a background tab's report is ignored");
-	app.atlasEdgePull(views[0].$.view);
+	app.atlasShowToolbars();
 	assert.strictEqual(root.className, "");
 	assert.strictEqual(app.atlasTabs[0].webAppChrome, true);
+});
+
+test("the menu is the way back: its item says what it does, and does it once per opening", () => {
+	const app0 = { id: "https://app.example/", scope: "https://app.example/inbox/", display: "standalone" };
+	const { app, root } = chromelessApp({ tabs: [
+		{ url: "https://app.example/inbox/1", tab: { webApp: app0 } },
+		{ url: "https://b.example/" },
+	] });
+	const item = { caption: "", disabled: null, setCaption(c) { this.caption = c; }, setDisabled(d) { this.disabled = d; } };
+	app.$.fullscreenItem = item;
+	app.atlasApplyChromeless();
+	app.toggleAppMenuItems();
+	assert.strictEqual(item.caption, "Show Toolbars", "a web app's window");
+	assert.strictEqual(item.disabled, false);
+	app.fullscreenClick();
+	app.fullscreenClick();               // AppMenu's second onclick for the same tap
+	assert.strictEqual(root.className, "");
+	assert.strictEqual(app.atlasTabs[0].webAppChrome, true);
+	assert.ok(!app.atlasUserFullscreen, "toolbars shown, not Full Screen entered");
+
+	app.toggleAppMenuItems();
+	assert.strictEqual(item.caption, "Full Screen", "the toolbars are up");
+	app.fullscreenClick();
+	assert.strictEqual(root.className, "atlas-chromeless");
+	assert.strictEqual(app.atlasUserFullscreen, true);
+	app.toggleAppMenuItems();
+	assert.strictEqual(item.caption, "Exit Full Screen");
+	app.fullscreenClick();
+	assert.strictEqual(root.className, "");
+	assert.strictEqual(app.atlasUserFullscreen, false);
 });
 
 test("display fullscreen also takes the card, and gets it back after a video", () => {

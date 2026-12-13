@@ -14,10 +14,12 @@
  * The page view is a native view positioned from its placeholder, so once the layout has moved its
  * bounds are pushed again.
  *
- * With no toolbars there is nothing of Atlas's on screen to tap, so the way back is a gesture the
- * page reports (ChromiumWebView.edgePullScript): pulling down from the top edge of the page leaves
- * Full Screen, or brings a web app's toolbars back until it is next launched. The app menu has the
- * same item, where the system offers one.
+ * With no toolbars there is nothing of Atlas's on screen to tap, so the way back is the app menu,
+ * the system's own: "Atlas Web" in the status bar, as for any webOS app. Its Exit Full Screen leaves
+ * Full Screen; in a web app's window it reads Show Toolbars and brings them back until the app is next
+ * launched. A pull down from the page's top edge was tried first and dropped: on a phone the shell
+ * takes a flick that starts that close to the status bar as its own (Units.gu(5), CardShell.qml) and
+ * opened the system menu over the page each time.
  *
  * Loaded after TabLayer.js and before the phone layer, and inert on the WPE host. */
 if (window.__atlasChromium) {
@@ -98,11 +100,9 @@ if (window.__atlasChromium) {
         this.atlasApplyChromeless();
     };
 
-    /* The page's top edge was pulled down (see the top of this file). Only the tab on screen counts:
-     * a background tab cannot be touched, so a report from one is stale. */
-    proto.atlasEdgePull = function (inWebView) {
-        var wv = activeWebView(this);
-        if (inWebView && wv && inWebView !== wv) { return; }
+    /* The toolbars back: Full Screen left, or a web app's window showing them (see the top of
+     * this file). */
+    proto.atlasShowToolbars = function () {
         if (this.atlasUserFullscreen) {
             this.atlasSetFullscreen(false);
             return;
@@ -147,7 +147,7 @@ if (window.__atlasChromium) {
         this._menuArmed = false;
         var tab = this.atlasActiveTab();
         if (!this.atlasUserFullscreen && tab && tab.webApp && this.atlasChromeless().chromeless) {
-            this.atlasEdgePull(null);
+            this.atlasShowToolbars();
             return;
         }
         this.atlasSetFullscreen(!this.atlasUserFullscreen);

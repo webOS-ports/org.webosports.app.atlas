@@ -879,34 +879,10 @@ enyo.kind({
             "    if (window.requestAnimationFrame) { window.requestAnimationFrame(report); }" +
             "    else { window.setTimeout(report, 16); }" +
             "  }, true);" +
-            this.edgePullScript() +
             this.webAppScript() +
             this.findEngineScript() +
             "})();";
         this.runScript(js);
-    },
-
-    /* Full screen and web app mode hide Atlas's toolbars, and the page then covers everything Atlas
-     * could draw a way back on (it is a native view above the UI page). So the way back is a gesture
-     * the page itself reports: a finger that starts at the page's top edge and pulls down. Only
-     * reported, never prevented - the page still sees its own touches. */
-    EDGE_PULL_START: 24,       // css px from the top of the page
-    EDGE_PULL_DISTANCE: 64,    // css px down, mostly vertical
-    edgePullScript: function () {
-        return "" +
-            "  var ex = 0, ey = -1;" +
-            "  document.addEventListener('touchstart', function (e) {" +
-            "    var t = e.touches && e.touches.length === 1 && e.touches[0];" +
-            "    ey = (t && t.clientY <= " + this.EDGE_PULL_START + ") ? t.clientY : -1;" +
-            "    ex = t ? t.clientX : 0;" +
-            "  }, { capture: true, passive: true });" +
-            "  document.addEventListener('touchmove', function (e) {" +
-            "    var t = e.touches && e.touches[0];" +
-            "    if (ey < 0 || !t) { return; }" +
-            "    var dy = t.clientY - ey, dx = Math.abs(t.clientX - ex);" +
-            "    if (dy >= " + this.EDGE_PULL_DISTANCE + " && dx < dy) { ey = -1; ipc.post('edge', { edge: 'top' }); }" +
-            "  }, { capture: true, passive: true });" +
-            "  document.addEventListener('touchend', function () { ey = -1; }, { capture: true, passive: true });";
     },
 
     /* What the page says about itself as an installable web app, gathered IN the page on request
@@ -986,10 +962,6 @@ enyo.kind({
     onWebAppInfo: function (msg) {
         if (!msg || msg.token !== this._webAppWaiting || !this._webAppCallback) { return; }
         this._webAppCallback(msg);
-    },
-    onEdgePull: function () {
-        var app = window.__atlasApp;
-        if (app && app.atlasEdgePull) { app.atlasEdgePull(this); }
     },
 
     /* Find-in-page, in the page. pageContents has no find API at all, so Atlas used to call bare
@@ -1096,7 +1068,6 @@ enyo.kind({
             this._ipc.on("hold", function (msg) { self.onPageHold(msg || {}); });
             this._ipc.on("url", function (msg) { self.onPageUrl(msg || {}); });
             this._ipc.on("find", function (msg) { self.reportFindResult(msg || {}); });
-            this._ipc.on("edge", function () { self.onEdgePull(); });
             this._ipc.on("webapp", function (msg) { self.onWebAppInfo(msg || null); });
         } catch (e) {
             enyo.log("[Atlas] input bridge unavailable: " + e);

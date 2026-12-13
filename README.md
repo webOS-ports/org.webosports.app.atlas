@@ -30,7 +30,7 @@ which implementation is live, at runtime:
 | `source/engine/TabLayer.js` | **Chromium host.** `browser_shell` gives an app one window, so webOS *cards* become in-app *tabs*. |
 | `source/engine/ChromiumOverlay.js` | **Chromium host.** A page view is composited *above* the UI page, so it is clipped (or hidden) whenever Atlas draws a menu, dialog or drawer over it. |
 | `source/engine/SiteView.js` | **Chromium host.** Desktop or mobile site: the default (Preferences; *Automatic* is mobile on a phone, desktop on a tablet) and the per-site choice from the app menu. The engine takes a user agent only when a page view is made, so a switch rebuilds the tab's page view. |
-| `source/engine/Chromeless.js` | **Chromium host.** Full Screen, and an installed web app's window: the page gets the whole card without Atlas's toolbars. Pulling down from the page's top edge brings them back. |
+| `source/engine/Chromeless.js` | **Chromium host.** Full Screen, and an installed web app's window: the page gets the whole card without Atlas's toolbars. The app menu ("Atlas Web" in the status bar) brings them back. |
 | `source/engine/WebApps.js` | **Chromium host.** Add to Launcher reads the page's web app manifest; a site that asks for an app's window is installed as one (a launch point with `params.webApp`), and opens in a chromeless tab of its own. |
 
 Everything in `source/engine/` except `AtlasHost.js` is inert on the other host. Note that the files
