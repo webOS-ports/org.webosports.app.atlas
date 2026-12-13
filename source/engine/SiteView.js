@@ -10,7 +10,10 @@
  *
  * Both are browser preferences (com.palm.browserpreferences): defaultViewMode ("auto" | "mobile" |
  * "desktop") and siteViewModes ({ host: "mobile" | "desktop" }), so they live in the same db8 kind as
- * the other toggles and need no kind of their own.
+ * the other toggles and need no kind of their own. siteViewModes is stored as JSON text, not as an
+ * object: a preference is saved with db8's merge, which merges an object into the stored one key by
+ * key and has no way to drop a key (MojDb::mergeInto), so a site set back to the default kept its old
+ * choice. Text is replaced whole. An object stored before this is still read.
  *
  * The engine asks window.AtlasSiteView.modeFor(url) before every load. Loaded after BrowserApp.js
  * and Preferences.js, and inert on the WPE host, whose engine has no way to change its user agent. */
@@ -49,9 +52,13 @@ if (window.__atlasChromium) {
         setDefault: function (inMode) {
             state.def = (inMode === "mobile" || inMode === "desktop") ? inMode : "auto";
         },
-        /* Replaced wholesale from the stored preference; a malformed value counts as none. */
+        /* Replaced wholesale from the stored preference (JSON text, or an object as first stored); a
+         * malformed value counts as none. */
         setSites: function (inSites) {
             var clean = {};
+            if (typeof inSites === "string") {
+                try { inSites = JSON.parse(inSites); } catch (e) { inSites = null; }
+            }
             if (inSites && typeof inSites === "object") {
                 for (var k in inSites) {
                     if (Object.prototype.hasOwnProperty.call(inSites, k) && MODES[inSites[k]]) { clean[k] = inSites[k]; }
@@ -138,7 +145,7 @@ if (window.__atlasChromium) {
         var mode = api.other(api.modeFor(url));
         var sites = api.choose(url, mode);
         if (!sites) { return; }
-        this.preferenceChanged(this, "siteViewModes", "Browser", sites);
+        this.preferenceChanged(this, "siteViewModes", "Browser", JSON.stringify(sites));
         var wv = b.$ && b.$.view;
         if (wv && wv.setViewMode) { wv.setViewMode(mode); }
     };
@@ -152,7 +159,7 @@ if (window.__atlasChromium) {
         for (var j = 0; j < results.length; j++) { have[results[j].key] = true; }
         var kind = this.$.browserPrefsService.dbKind, missing = [];
         if (!have.defaultViewMode) { missing.push({ _kind: kind, key: "defaultViewMode", value: "auto" }); }
-        if (!have.siteViewModes) { missing.push({ _kind: kind, key: "siteViewModes", value: {} }); }
+        if (!have.siteViewModes) { missing.push({ _kind: kind, key: "siteViewModes", value: "{}" }); }
         if (missing.length && results.length) {
             // An existing profile: add ours, then let the original run its own migration.
             this.$.browserPrefsService.call({ objects: missing }, { method: "put" });

@@ -262,9 +262,16 @@ test("SiteView: the menu item names the other site and stores the choice", () =>
 	app.siteViewClick();
 	app.siteViewClick();                     // the AppMenu's second fire
 	assert.deepStrictEqual(switched, ["mobile"]);
-	assert.deepStrictEqual(app.saved, ["siteViewModes", "Browser", { "a.example": "mobile" }]);
+	assert.deepStrictEqual(app.saved, ["siteViewModes", "Browser", JSON.stringify({ "a.example": "mobile" })]);
 	app.toggleAppMenuItems();
 	assert.strictEqual(item.caption, "Desktop Site");
+	// Back to the default: the site is forgotten, and what is stored says so. db8's merge cannot drop
+	// a key from a stored object, so it has to be text, which a merge replaces whole.
+	app.siteViewClick();
+	assert.deepStrictEqual(switched, ["mobile", "desktop"]);
+	assert.deepStrictEqual(app.saved, ["siteViewModes", "Browser", "{}"]);
+	app.toggleAppMenuItems();
+	assert.strictEqual(item.caption, "Mobile Site");
 	app.$.browser.url = "about:blank";
 	app.toggleAppMenuItems();
 	assert.strictEqual(item.disabled, true);
@@ -277,13 +284,18 @@ test("SiteView: preferences reach the policy, not the Browser, and missing recor
 		$: { browserPrefsService: { dbKind: "com.palm.browserpreferences:1", call: (p) => puts.push(p) } },
 	});
 	app.applyPreference("defaultViewMode", "mobile");
-	app.applyPreference("siteViewModes", { "a.example": "desktop" });
+	app.applyPreference("siteViewModes", JSON.stringify({ "a.example": "desktop" }));
 	app.applyPreference("blockPopups", true);
 	assert.deepStrictEqual(app.applied, [["blockPopups", true]]);
 	assert.strictEqual(sandbox.AtlasSiteView.modeFor("https://b.example/"), "mobile");
 	assert.strictEqual(sandbox.AtlasSiteView.modeFor("https://a.example/"), "desktop");
+	app.applyPreference("siteViewModes", { "c.example": "desktop" });     // as stored before it was text
+	assert.strictEqual(sandbox.AtlasSiteView.modeFor("https://c.example/"), "desktop");
+	app.applyPreference("siteViewModes", "{not json");
+	assert.strictEqual(sandbox.AtlasSiteView.modeFor("https://c.example/"), "mobile", "unreadable: no choices");
 	app.gotInitialBrowserPreferences(null, { results: [{ key: "blockPopups", value: true }] });
 	assert.deepStrictEqual(plain(puts.map((p) => p.objects.map((o) => o.key))), [["defaultViewMode", "siteViewModes"]]);
+	assert.strictEqual(puts[0].objects[1].value, "{}");
 	puts.length = 0;
 	app.gotInitialBrowserPreferences(null, { results: [{ key: "defaultViewMode" }, { key: "siteViewModes" }] });
 	assert.deepStrictEqual(puts, []);
