@@ -51,7 +51,8 @@ function atlasWebViewConfig() {
 enyo.kind({
 	name: "Browser",
 	kind: enyo.VFlexBox,
-	className: "basic-back",
+	// atlas-browser-view: what css/app-modes.css hides this page's toolbar by, and not the start page's
+	className: "basic-back atlas-browser-view",
 	published: {
 		url: "",
 		searchPreferences: {},

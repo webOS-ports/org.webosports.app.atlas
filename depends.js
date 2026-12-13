@@ -18,6 +18,7 @@ enyo.depends(
 	"source/engine/ChromiumOverlay.js",
 	"source/engine/ChromiumPlayback.js",
 	"css/chromium-tabs.css",
+	"css/app-modes.css",
 	"$enyo-lib/printdialog/",
 	"css/browser.css",
 	"css/phone.css",
@@ -50,6 +51,10 @@ enyo.depends(
 	"source/ProgressItem.js",
 	"source/BrowserApp.js",
 	"source/engine/TabLayer.js",
+	// After TabLayer (they patch its tab handling) and before the phone layer, which loads last.
+	"source/engine/SiteView.js",
+	"source/engine/Chromeless.js",
+	"source/engine/WebApps.js",
 	"source/phone/PhoneLayer.js",
 	"source/BrowserContextMenu.js",
 	"source/ReaderView.js",

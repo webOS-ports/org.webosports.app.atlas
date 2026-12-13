@@ -89,11 +89,22 @@ enyo.kind({
         // browser_shell_ipc gives the PAGE a ShellIpc constructor, which is how injected script talks
         // back to us (see installInputBridge).
         var params = { partition: this.getPartition(), api: ["v8/browser_shell_ipc"] };
+        // The user agent is fixed when the page is made (see setViewMode), so it is chosen for the
+        // first page this view will load.
+        // A view made before it has anything to load starts as the default site, which is what its
+        // first page will most likely want.
+        var sv = window.AtlasSiteView;
+        if (this.pendingUrl) { this.viewMode = this.viewModeFor(this.pendingUrl, this.viewMode); }
+        else if (!this.viewMode && sv && sv.defaultMode) { this.viewMode = sv.defaultMode(); }
+        var ua = this.userAgentFor(this.viewMode);
+        if (ua) { params["user-agent"] = ua; }
+        this._uaMode = this.viewMode || "";
         this.pageView = new window.PageView({ "page-contents-params": params });
         shellWin.pageView.addChildView(this.pageView);
         this.pageContents = this.pageView.pageContents;
         this.wireEvents();
-        this.pageView.setVisible(true);
+        this.reapplyPagePrefs();
+        this.pageView.setVisible(this.shouldPaint());
         this.scheduleBoundsSync();
         if (this.pendingUrl) {
             var u = this.pendingUrl;
@@ -125,6 +136,82 @@ enyo.kind({
     getPartition: function () {
         var id = this.identifier || "";
         return (id.indexOf("private") === 0) ? ("atlas-private-" + id) : "persist:atlas";
+    },
+
+    // ---------------------------------------------------------------------------------------------
+    // desktop or mobile site: the user agent
+    // ---------------------------------------------------------------------------------------------
+    /* browser_shell takes a page's user agent only when the page is made ("user-agent" in the
+     * page-contents params; pageContents.userAgent is read-only after that), so switching a tab
+     * between the desktop and the mobile site means a new page view (setViewMode).
+     *
+     * The engine's own string is Chromium's desktop Linux one, on phones too, and with it go client
+     * hints that say mobile ?0. Desktop therefore needs no override, unless the engine was started
+     * with a mobile string. Mobile is Chrome for Android's reduced string with the engine's version
+     * in it. An override with no client-hint values makes Chromium send none, so the hints cannot
+     * contradict it (content/browser/client_hints, disable_due_to_custom_ua). */
+    engineUserAgent: function () {
+        try { return String((window.navigator && window.navigator.userAgent) || ""); } catch (e) { return ""; }
+    },
+    userAgentFor: function (inMode) {
+        var engine = this.engineUserAgent();
+        var m = /Chrome\/([\d.]+)/.exec(engine);
+        if (!m) { return ""; }                  // not a Chromium string to build on: leave the engine's
+        var chrome = "Chrome/" + m[1];
+        var mobileEngine = /Mobile|Android/.test(engine);
+        if (inMode === "mobile") {
+            return mobileEngine ? "" : ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) " + chrome + " Mobile Safari/537.36");
+        }
+        if (inMode === "desktop" && mobileEngine) {
+            return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " + chrome +
+                " Safari/537.36";
+        }
+        return "";
+    },
+    /* Which site a URL should get: the app decides (SiteView.js); without it, whatever the view has. */
+    viewModeFor: function (inUrl, inCurrent) {
+        var sv = window.AtlasSiteView;
+        var mode = (sv && sv.modeFor) ? sv.modeFor(inUrl) : "";
+        return mode || inCurrent || "";
+    },
+    /* Rebuild the page with the other user agent and load inUrl (default: the page it is showing) in
+     * it. The tab's back/forward history goes with the old page: the engine has no way to carry it
+     * over. Returns true when the page was rebuilt. */
+    setViewMode: function (inMode, inUrl) {
+        inMode = inMode || "";
+        this.viewMode = inMode;
+        if (!this.pageView) { return false; }
+        if (this.userAgentFor(inMode) === this.userAgentFor(this._uaMode)) {
+            this._uaMode = inMode;
+            return false;
+        }
+        var url = inUrl || this.committedUrl || this.requestedUrl || this.url || "";
+        if (this.isGonePage(url)) { url = this._goneUrl || this.requestedUrl || ""; }
+        enyo.log("[Atlas] " + (inMode || "default") + " site for " + url);
+        this.teardownPageView();
+        this.pendingUrl = null;
+        this.createPageView();
+        if (this.pageView) {
+            if (this._engineActive !== false) {
+                var shellWin = window.shell && window.shell.shellWindow;
+                try { if (shellWin) { shellWin.pageView.bringToFront(this.pageView); } } catch (e) {}
+            }
+            this._bounds = "";
+            this.scheduleBoundsSync();
+        }
+        // Loaded as is: this IS the choice, so loadUrl's own check must not undo it.
+        if (url && !this.isBlank(url)) { this.loadUrl(url, true); }
+        return true;
+    },
+    /* Preferences the app set on the old page (callBrowserAdapter) carry over to a new one. */
+    reapplyPagePrefs: function () {
+        var p = this._pagePrefs || {}, pc = this.pageContents;
+        if (!pc) { return; }
+        try {
+            if (p.js !== undefined && typeof pc.setEnableJavascript === "function") { pc.setEnableJavascript(p.js); }
+            if (p.cookies !== undefined && typeof pc.setAcceptCookies === "function") { pc.setAcceptCookies(p.cookies); }
+        } catch (e) {}
     },
 
     // ---------------------------------------------------------------------------------------------
@@ -792,9 +879,117 @@ enyo.kind({
             "    if (window.requestAnimationFrame) { window.requestAnimationFrame(report); }" +
             "    else { window.setTimeout(report, 16); }" +
             "  }, true);" +
+            this.edgePullScript() +
+            this.webAppScript() +
             this.findEngineScript() +
             "})();";
         this.runScript(js);
+    },
+
+    /* Full screen and web app mode hide Atlas's toolbars, and the page then covers everything Atlas
+     * could draw a way back on (it is a native view above the UI page). So the way back is a gesture
+     * the page itself reports: a finger that starts at the page's top edge and pulls down. Only
+     * reported, never prevented - the page still sees its own touches. */
+    EDGE_PULL_START: 24,       // css px from the top of the page
+    EDGE_PULL_DISTANCE: 64,    // css px down, mostly vertical
+    edgePullScript: function () {
+        return "" +
+            "  var ex = 0, ey = -1;" +
+            "  document.addEventListener('touchstart', function (e) {" +
+            "    var t = e.touches && e.touches.length === 1 && e.touches[0];" +
+            "    ey = (t && t.clientY <= " + this.EDGE_PULL_START + ") ? t.clientY : -1;" +
+            "    ex = t ? t.clientX : 0;" +
+            "  }, { capture: true, passive: true });" +
+            "  document.addEventListener('touchmove', function (e) {" +
+            "    var t = e.touches && e.touches[0];" +
+            "    if (ey < 0 || !t) { return; }" +
+            "    var dy = t.clientY - ey, dx = Math.abs(t.clientX - ex);" +
+            "    if (dy >= " + this.EDGE_PULL_DISTANCE + " && dx < dy) { ey = -1; ipc.post('edge', { edge: 'top' }); }" +
+            "  }, { capture: true, passive: true });" +
+            "  document.addEventListener('touchend', function () { ey = -1; }, { capture: true, passive: true });";
+    },
+
+    /* What the page says about itself as an installable web app, gathered IN the page on request
+     * (requestWebAppInfo): the manifest is fetched from the page's own origin with the page's own
+     * rules (the link's crossorigin attribute), which the UI page, being another origin, could not
+     * do. The icon is fetched the same way and drawn down to ICON_SIZE as a PNG data: URL, so the
+     * launcher has a picture of its own rather than an address it may not be able to load. Each
+     * step that fails (no manifest, a CSP that refuses the fetch, a cross-origin icon) just leaves
+     * its part out; the app falls back on the page's title and icons. */
+    WEBAPP_ICON_SIZE: 128,
+    webAppScript: function () {
+        return "" +
+            "  var abs = function (u) { try { return new URL(u, document.baseURI).href; } catch (e) { return ''; } };" +
+            "  var pageIcons = function () {" +
+            "    var out = [], ls = document.querySelectorAll('link[rel~=\"icon\"],link[rel~=\"apple-touch-icon\"]');" +
+            "    for (var i = 0; i < ls.length; i++) {" +
+            "      out.push({ src: abs(ls[i].getAttribute('href')), sizes: ls[i].getAttribute('sizes') || ''," +
+            "                 type: ls[i].getAttribute('type') || '', rel: ls[i].rel || '' });" +
+            "    }" +
+            "    return out;" +
+            "  };" +
+            "  var iconData = function (src, size) {" +
+            "    if (!src || !window.fetch || !window.createImageBitmap) { return Promise.resolve(''); }" +
+            "    return fetch(src, { credentials: 'same-origin' }).then(function (r) {" +
+            "      if (!r.ok) { throw new Error('icon ' + r.status); }" +
+            "      return r.blob();" +
+            "    }).then(function (b) { return createImageBitmap(b); }).then(function (bmp) {" +
+            "      var c = document.createElement('canvas'); c.width = size; c.height = size;" +
+            "      var g = c.getContext('2d'), k = Math.min(size / bmp.width, size / bmp.height);" +
+            "      var w = bmp.width * k, h = bmp.height * k;" +
+            "      g.drawImage(bmp, (size - w) / 2, (size - h) / 2, w, h);" +
+            "      return c.toDataURL('image/png');" +
+            "    })['catch'](function () { return ''; });" +
+            "  };" +
+            "  window.__atlasWebApp = function (token) {" +
+            "    var link = document.querySelector('link[rel~=\"manifest\"]');" +
+            "    var theme = document.querySelector('meta[name=\"theme-color\"]');" +
+            "    var info = { token: token, url: location.href, title: document.title || ''," +
+            "                 manifestUrl: link ? abs(link.getAttribute('href')) : '', manifest: null," +
+            "                 icons: pageIcons(), themeColor: theme ? theme.getAttribute('content') || '' : '' };" +
+            "    var send = function () { ipc.post('webapp', info); };" +
+            "    var got = info.manifestUrl && window.fetch ?" +
+            "      fetch(info.manifestUrl, { credentials: (link.crossOrigin === 'use-credentials') ? 'include' : 'omit' })" +
+            "        .then(function (r) { if (!r.ok) { throw new Error('manifest ' + r.status); } return r.json(); })" +
+            "        .then(function (m) { info.manifest = (m && typeof m === 'object') ? m : null; })" +
+            "        ['catch'](function (e) { info.manifestError = String(e && e.message || e); })" +
+            "      : Promise.resolve();" +
+            "    got.then(function () {" +
+            "      var pick = window.__atlasPickIcon ? window.__atlasPickIcon(info) : '';" +
+            "      return iconData(pick, " + this.WEBAPP_ICON_SIZE + ").then(function (d) { info.iconSrc = pick; info.iconData = d; });" +
+            "    }).then(send, send);" +
+            "  };";
+    },
+    /* Ask the page for its web app details. The answer comes back over the bridge ('webapp'); if
+     * it does not within WEBAPP_TIMEOUT_MS (no bridge yet, the page is busy or gone), inCallback gets
+     * null and the caller works from what it already knows. */
+    WEBAPP_TIMEOUT_MS: 5000,
+    requestWebAppInfo: function (inPickIcon, inCallback) {
+        var self = this, token = "w" + (++this._webAppSeq || (this._webAppSeq = 1));
+        var done = false;
+        var finish = function (info) {
+            if (done) { return; }
+            done = true;
+            if (self._webAppWaiting === token) { self._webAppWaiting = null; self._webAppCallback = null; }
+            inCallback(info);
+        };
+        this._webAppWaiting = token;
+        this._webAppCallback = finish;
+        if (!this.pageContents) { finish(null); return; }
+        setTimeout(function () { finish(null); }, this.WEBAPP_TIMEOUT_MS);
+        // The icon choice is the app's (WebApps.js), handed to the page as a function source so the
+        // page can fetch the one it picked from the manifest it just read.
+        this.runScript(
+            "try { window.__atlasPickIcon = " + String(inPickIcon || "null") + "; } catch (e) {}" +
+            "if (window.__atlasWebApp) { window.__atlasWebApp(" + JSON.stringify(token) + "); }");
+    },
+    onWebAppInfo: function (msg) {
+        if (!msg || msg.token !== this._webAppWaiting || !this._webAppCallback) { return; }
+        this._webAppCallback(msg);
+    },
+    onEdgePull: function () {
+        var app = window.__atlasApp;
+        if (app && app.atlasEdgePull) { app.atlasEdgePull(this); }
     },
 
     /* Find-in-page, in the page. pageContents has no find API at all, so Atlas used to call bare
@@ -901,6 +1096,8 @@ enyo.kind({
             this._ipc.on("hold", function (msg) { self.onPageHold(msg || {}); });
             this._ipc.on("url", function (msg) { self.onPageUrl(msg || {}); });
             this._ipc.on("find", function (msg) { self.reportFindResult(msg || {}); });
+            this._ipc.on("edge", function () { self.onEdgePull(); });
+            this._ipc.on("webapp", function (msg) { self.onWebAppInfo(msg || null); });
         } catch (e) {
             enyo.log("[Atlas] input bridge unavailable: " + e);
         }
@@ -925,6 +1122,7 @@ enyo.kind({
     onPageUrl: function (msg) {
         var href = msg && msg.href;
         if (!href || this.isBlank(href) || this.isGonePage(href)) { return; }
+        if (this.checkViewMode(href)) { return; }      // reloading with the other site; it reports again
         this.url = href;
         if (msg.title) { this.title = msg.title; }
         this.refreshNavState();
@@ -992,13 +1190,25 @@ enyo.kind({
     goToUrl: function (inUrl) {
         this.setUrl(inUrl);
     },
-    loadUrl: function (inUrl) {
+    loadUrl: function (inUrl, inKeepViewMode) {
         var u = this.normalizeUrl(this.stripMarkers(inUrl));
         if (!u) { return; }
         this.requestedUrl = u;
         this._reissued = false;
         if (!this.pageContents) { this.pendingUrl = u; return; }
+        // Desktop or mobile site: a page with the wrong user agent is replaced before it loads.
+        var mode = inKeepViewMode ? (this._uaMode || "") : this.viewModeFor(u, this._uaMode);
+        if (mode !== (this._uaMode || "") && this.setViewMode(mode, u)) { return; }
         try { this.pageContents.loadURL(u); } catch (e) { this.error("[Atlas] loadURL failed " + e); }
+    },
+    /* A link followed inside the page reaches a site without passing loadUrl. If the user chose the
+     * other site for it, load it again with that user agent - once per URL, so a site the engine
+     * keeps redirecting cannot loop. */
+    checkViewMode: function (inHref) {
+        var mode = this.viewModeFor(inHref, this._uaMode);
+        if (mode === (this._uaMode || "") || this._modeFixedFor === inHref) { return false; }
+        this._modeFixedFor = inHref;
+        return this.setViewMode(mode, inHref);
     },
     /* Chromium's loadURL needs an absolute URL. Atlas hands the engine whatever the user typed once it
      * decides the input is a URL rather than a search, and BrowserServer used to normalise a bare
@@ -1134,11 +1344,13 @@ enyo.kind({
         /* Web preferences, on a patched webruntime. The stock engine exposes neither, so both stay
          * no-ops there rather than throwing into Atlas's call sites. */
         case "setEnableJavascript":
+            (this._pagePrefs = this._pagePrefs || {}).js = !!a[0];
             if (pc && typeof pc.setEnableJavascript === "function") {
                 try { pc.setEnableJavascript(!!a[0]); } catch (e) {}
             } else { this.unsupported(inMethod); }
             break;
         case "setAcceptCookies":
+            (this._pagePrefs = this._pagePrefs || {}).cookies = !!a[0];
             if (pc && typeof pc.setAcceptCookies === "function") {
                 try { pc.setAcceptCookies(!!a[0]); } catch (e) {}
             } else { this.unsupported(inMethod); }
