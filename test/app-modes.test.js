@@ -46,12 +46,13 @@ function load(files, extra) {
 			kind: (def) => { kinds[def.name] = def; },
 			BrowserApp: function () {},
 			log: () => {}, warn: () => {},
-			json: { stringify: JSON.stringify },
+			json: { stringify: JSON.stringify, parse: JSON.parse },
 			windows: { addBannerMessage: (m) => sandbox.banners.push(m) },
 			fetchAppId: () => "org.webosports.app.atlas",
 			Control: {},
 		},
 		banners: [],
+		ATLAS_DOWNLOAD_SERVICE: "luna://com.webos.service.downloadmanager/",
 		__atlasChromium: true,
 	}, extra || {});
 	sandbox.enyo.BrowserApp.prototype = appProto;
@@ -363,6 +364,8 @@ test("manifest: the icon picker runs in the page on its own", () => {
 });
 
 test("launch params: an app's window only for its own pages", () => {
+	assert.strictEqual(W.appFromParams({ target: "atlas-webapp:https://app.example/inbox/",
+		webApp: { scope: "https://app.example/inbox/" } }).startUrl, "https://app.example/inbox/", "the marker is no part of the address");
 	assert.deepStrictEqual(plain(W.appFromParams({ url: "https://app.example/inbox/", webApp: {
 		id: "https://app.example/inbox/", scope: "https://app.example/inbox/", display: "standalone", name: "Mail" } })), {
 		id: "https://app.example/inbox/", startUrl: "https://app.example/inbox/", scope: "https://app.example/inbox/",
@@ -469,33 +472,94 @@ test("display fullscreen also takes the card, and gets it back after a video", (
 
 test("relaunch from an app's icon: its open tab comes back as it was, else a tab for it", () => {
 	const app0 = { id: "https://app.example/inbox/", scope: "https://app.example/inbox/", display: "standalone" };
-	const params = { url: "https://app.example/inbox/", webApp: { id: app0.id, scope: app0.scope, display: "standalone", name: "Mail" } };
+	const lp = { id: "org.webosports.app.atlas", launchPointId: "org.webosports.app.atlas_1", params: {
+		target: "atlas-webapp:https://app.example/inbox/",
+		webApp: { id: app0.id, scope: app0.scope, display: "standalone", name: "Mail" } } };
+	// What browser_shell hands the page on a relaunch: the target, as url, and nothing else.
+	const relaunch = { url: "atlas-webapp:https://app.example/inbox/" };
 	const { app, L } = chromelessApp({ tabs: [
 		{ url: "https://b.example/" },
 		{ url: "https://app.example/inbox/42", tab: { webApp: app0, webAppChrome: true } },
 	] });
-	L.sandbox.enyo.windowParams = params;
+	const asked = [];
+	app.$.launchPointsService = { call: (p) => asked.push(p) };
+	L.sandbox.enyo.windowParams = relaunch;
 	assert.strictEqual(app.applicationRelaunchHandler(), true);
+	assert.strictEqual(asked.length, 1, "SAM is asked which app this is");
+	assert.strictEqual(app.atlasActive, 0, "nothing happens before it answers");
+	app.atlasGotLaunchPoints(null, { launchPoints: [
+		// Another app's launch point with the same target is not ours.
+		{ id: "other.app", params: { target: lp.params.target, webApp: { id: "elsewhere", scope: app0.scope } } },
+		{ id: "org.webosports.app.atlas", launchPointId: "org.webosports.app.atlas_default" },
+		lp,
+	] });
 	assert.strictEqual(app.atlasActive, 1);
 	assert.strictEqual(app.atlasTabs[1].view.url, "https://app.example/inbox/42", "not reloaded");
 	assert.strictEqual(app.atlasTabs[1].webAppChrome, false, "the app's window again");
 	assert.strictEqual(L.root.className, "atlas-chromeless");
-	// Not open: a new tab, marked as the app's.
+	app.atlasGotLaunchPoints(null, { launchPoints: [lp] });
+	assert.strictEqual(app.atlasTabs.length, 2, "an answer nobody waits for does nothing");
+
+	// Not open: a new tab, marked as the app's. A first launch's full params need no lookup.
 	const two = chromelessApp({ tabs: [{ url: "https://b.example/" }] });
-	two.L.sandbox.enyo.windowParams = params;
+	two.app.$.launchPointsService = { call: () => { throw new Error("no lookup needed"); } };
+	two.L.sandbox.enyo.windowParams = lp.params;
 	two.app.applicationRelaunchHandler();
 	assert.strictEqual(two.app.atlasTabs.length, 2);
 	assert.strictEqual(two.app.atlasTabs[1].webApp.id, app0.id);
 	assert.strictEqual(two.app.atlasTabs[1].view.url, "https://app.example/inbox/");
+
+	// Its icon removed meanwhile: SAM has no such launch point, and the address opens as a page.
+	const three = chromelessApp({ tabs: [{ url: "https://b.example/" }] });
+	three.app.$.launchPointsService = { call: () => {} };
+	three.L.sandbox.enyo.windowParams = relaunch;
+	three.app.applicationRelaunchHandler();
+	three.app.atlasGotLaunchPoints(null, { returnValue: false });
+	assert.strictEqual(three.app.atlasTabs.length, 2);
+	assert.strictEqual(three.app.atlasTabs[1].view.url, "https://app.example/inbox/");
+	assert.strictEqual(three.app.atlasTabs[1].webApp, undefined);
+	assert.strictEqual(three.L.root.className, "");
+
 	// Plain launches are not this file's.
 	two.L.sandbox.enyo.windowParams = { url: "https://c.example/" };
 	two.app.applicationRelaunchHandler();
 	assert.strictEqual(two.app.origRelaunched, true);
 });
 
+test("first launch from an app's icon: its tab, and BrowserApp gets the address without the marker", () => {
+	// BrowserApp's own rendered, as the prototype has it before WebApps.js wraps it: it loads
+	// p.target || p.url.
+	let loaded = null;
+	const L = load([], { PalmSystem: {} });
+	L.appProto.rendered = function () { const p = L.sandbox.enyo.windowParams; loaded = p.target || p.url; };
+	for (const f of ["engine/Chromeless.js", "engine/WebApps.js"]) {
+		vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "source", f), "utf8"), L.sandbox);
+	}
+	L.sandbox.enyo.windowParams = { target: "atlas-webapp:https://app.example/inbox/",
+		webApp: { id: "x", scope: "https://app.example/inbox/", display: "standalone" } };
+	const a = Object.assign(Object.create(L.appProto), {
+		atlasTabs: [{ name: "browser" }], atlasActive: 0, $: { pane: {} },
+		isBrowserShowing: () => false, atlasActiveView: () => null,
+	});
+	a.rendered();
+	assert.strictEqual(loaded, "https://app.example/inbox/");
+	assert.strictEqual(a.atlasTabs[0].webApp.scope, "https://app.example/inbox/");
+	// Without its details (an old launch point): the address all the same, as a page.
+	L.sandbox.enyo.windowParams = { target: "atlas-webapp:https://app.example/inbox/" };
+	const b = Object.assign(Object.create(L.appProto), {
+		atlasTabs: [{ name: "browser" }], atlasActive: 0, $: { pane: {} },
+		isBrowserShowing: () => false, atlasActiveView: () => null,
+	});
+	b.rendered();
+	assert.strictEqual(loaded, "https://app.example/inbox/");
+	assert.strictEqual(b.atlasTabs[0].webApp, undefined);
+});
+
 test("Add to Launcher: an app is installed with its window, a page as a shortcut", () => {
-	const { app, L } = chromelessApp({ tabs: [{ url: "https://app.example/inbox/1" }] });
-	const calls = [];
+	const timers = [];
+	const { app, L } = chromelessApp({ env: { setTimeout: (fn) => { timers.push(fn); return timers.length; } },
+		tabs: [{ url: "https://app.example/inbox/1" }] });
+	const calls = [], downloads = [];
 	const dialog = {
 		setTitle(t) { this.title = t; }, setUrl(u) { this.url = u; }, setIcons(i) { this.icons = i; },
 		setAcceptCaption(c) { this.caption = c; }, openAtCenter() { this.opened = true; },
@@ -507,32 +571,99 @@ test("Add to Launcher: an app is installed with its window, a page as a shortcut
 	};
 	app.$.browser = { url: "https://app.example/inbox/1", title: "Inbox", $: { view: wv }, createPageImages: () => ({ iconFile64: "https://app.example/favicon.ico" }) };
 	app.$.bookmarkDialog = dialog;
-	app.$.launchPointService = { call: (p) => calls.push(JSON.parse(JSON.stringify(p))) };
+	app.$.launchPointService = { call: (p) => calls.push(plain(p)) };
+	app.$.webAppIconService = { call: (p) => downloads.push(plain(p)) };
 	answer = { url: "https://app.example/inbox/1", title: "Inbox", manifestUrl: "https://app.example/manifest.json",
-		manifest: { short_name: "Mail", start_url: "/inbox/", display: "standalone" }, iconData: "data:image/png;base64,AAAA" };
+		manifest: { short_name: "Mail", start_url: "/inbox/", display: "standalone" },
+		iconSrc: "https://app.example/i192.png", iconData: "data:image/png;base64,AAAA" };
 	app.showAddtoLauncherDialog();
 	assert.strictEqual(dialog.caption, "Install");
 	assert.strictEqual(dialog.title, "Mail");
 	assert.strictEqual(dialog.url, "https://app.example/inbox/");
-	assert.strictEqual(dialog.icons.iconFile64, "data:image/png;base64,AAAA");
+	assert.strictEqual(dialog.icons.iconFile64, "data:image/png;base64,AAAA", "the dialog shows what the page drew");
 	app.atlasAddLaunchPoint("Mail &amp; more", dialog.url, dialog.icons);
+	// The icon is fetched to a file first: SAM takes an icon only as a path.
+	assert.strictEqual(calls.length, 0, "no launch point before the icon is there");
+	assert.strictEqual(downloads.length, 1);
+	assert.strictEqual(downloads[0].target, "https://app.example/i192.png");
+	assert.strictEqual(downloads[0].targetDir, "/media/internal/.webapps/");
+	assert.ok(/^atlas-webapp-[0-9a-f]+\.png$/.test(downloads[0].targetFilename), downloads[0].targetFilename);
+	assert.strictEqual(downloads[0].targetFilename, L.sandbox.AtlasWebApps.iconFileName("https://app.example/inbox/", "x.png"),
+		"named after the app, so installing it again reuses the name");
+	app.atlasIconStatus(null, { ticket: 9, amountReceived: 10 });
+	assert.strictEqual(calls.length, 0, "progress is not the end");
+	app.atlasIconStatus(null, { ticket: 9, completed: true, completionStatusCode: 200,
+		destPath: "/media/internal/.webapps/", destFile: downloads[0].targetFilename });
 	assert.deepStrictEqual(calls[0], {
-		id: "org.webosports.app.atlas", title: "Mail & more", icon: "data:image/png;base64,AAAA",
-		params: { url: "https://app.example/inbox/", webApp: {
+		id: "org.webosports.app.atlas", title: "Mail & more", icon: "/media/internal/.webapps/" + downloads[0].targetFilename,
+		params: { target: "atlas-webapp:https://app.example/inbox/", webApp: {
 			id: "https://app.example/inbox/", scope: "https://app.example/inbox/", display: "standalone", name: "Mail & more" } },
 	});
-	// The address edited out of the app's scope: a shortcut.
+	// The first install's timeout is still to come. A second install waiting for its icon must not
+	// be finished by it, without its icon.
+	app.showAddtoLauncherDialog();
+	app.atlasAddLaunchPoint("Mail", dialog.url, dialog.icons);
+	timers[0]();
+	assert.strictEqual(calls.length, 1, "another install's timeout adds nothing");
+	app.atlasIconStatus(null, { completed: true, completionStatusCode: 200, destPath: "/media/internal/.webapps/", destFile: "b.png" });
+	assert.strictEqual(calls[1].icon, "/media/internal/.webapps/b.png");
+	calls.pop();
+	timers.forEach((t) => t());
+	assert.strictEqual(calls.length, 1, "the timeouts after the icons add nothing");
+	app.atlasLaunchPointAdded(null, { returnValue: true }, { params: calls[0] });
+	assert.deepStrictEqual(plain(L.sandbox.banners), ["Added to the launcher: Mail & more"]);
+
+	// The address edited out of the app's scope: a shortcut. Its icon failed: no icon, still added.
 	app.showAddtoLauncherDialog();
 	app.atlasAddLaunchPoint("Mail", "https://other.example/", dialog.icons);
-	assert.deepStrictEqual(calls[1].params, { url: "https://other.example/" });
-	// No answer from the page (timeout): the page's own title and icon.
+	app.atlasIconFailed(null, { errorText: "nope" });
+	assert.deepStrictEqual(calls[1], { id: "org.webosports.app.atlas", title: "Mail", params: { target: "https://other.example/" } },
+		"target, not url: a relaunch brings Atlas nothing else");
+	// An icon that never finishes: added without one when the wait is over.
+	app.showAddtoLauncherDialog();
+	app.atlasAddLaunchPoint("Mail", dialog.url, dialog.icons);
+	timers.slice(-1)[0]();
+	assert.strictEqual(calls.length, 3);
+	assert.strictEqual(calls[2].icon, undefined);
+	// A download that ends in an HTTP error is no icon either.
+	app.showAddtoLauncherDialog();
+	app.atlasAddLaunchPoint("Mail", dialog.url, dialog.icons);
+	app.atlasIconStatus(null, { completed: true, completionStatusCode: 404, destPath: "/media/internal/.webapps/", destFile: "x.png" });
+	assert.strictEqual(calls[3].icon, undefined);
+
+	// No answer from the page (timeout): the page's own title, and its favicon fetched for the launcher.
 	answer = null;
 	app.showAddtoLauncherDialog();
 	assert.strictEqual(dialog.caption, "Add to Launcher");
 	assert.strictEqual(dialog.title, "Inbox");
 	assert.strictEqual(dialog.icons.iconFile64, "https://app.example/favicon.ico");
-	app.atlasLaunchPointAdded();
-	assert.deepStrictEqual(L.sandbox.banners, ["Added to the launcher: Mail"]);
+	app.atlasAddLaunchPoint("Inbox", dialog.url, dialog.icons);
+	assert.strictEqual(downloads.slice(-1)[0].target, "https://app.example/favicon.ico");
+	assert.ok(/\.ico$/.test(downloads.slice(-1)[0].targetFilename));
+	// Nothing fetchable (an inline icon): straight to SAM, which shows Atlas's own.
+	answer = { url: "https://app.example/x", title: "X", iconSrc: "data:image/png;base64,QQ" };
+	app.$.browser.createPageImages = () => ({});
+	app.showAddtoLauncherDialog();
+	const before = calls.length;
+	app.atlasAddLaunchPoint("X", "https://app.example/x", dialog.icons);
+	assert.strictEqual(calls.length, before + 1);
+	assert.strictEqual(calls[before].icon, undefined);
+});
+
+test("launcher icons stay out of the Downloads list", () => {
+	// BrowserApp's own handler, as the prototype has it before WebApps.js wraps it.
+	let seen = null;
+	const L = load([], {});
+	L.appProto.gotDownloadHistory = function (s, r) { seen = r.items.map((i) => JSON.parse(i.recordString).destFile); };
+	for (const f of ["engine/Chromeless.js", "engine/WebApps.js"]) {
+		vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "source", f), "utf8"), L.sandbox);
+	}
+	Object.create(L.appProto).gotDownloadHistory(null, { items: [
+		{ recordString: JSON.stringify({ destFile: "report.pdf" }) },
+		{ recordString: JSON.stringify({ destFile: "atlas-webapp-1a2b.png" }) },
+		{ recordString: JSON.stringify({ destFile: "photo.jpg" }) },
+	] });
+	assert.deepStrictEqual(plain(seen), ["report.pdf", "photo.jpg"]);
 });
 
 // --- the page's answer ----------------------------------------------------

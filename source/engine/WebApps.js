@@ -6,13 +6,22 @@
  * fullscreen) is offered as an app to install; any other page as a launcher shortcut, as before.
  *
  * Either way the result is a launch point of Atlas's own (SAM's addLaunchPoint), with the address in
- * its params, so a downgraded Atlas still opens it. An app's launch point also carries
+ * params.target. Not params.url: with Atlas already running, browser_shell hands the page a relaunch's
+ * target and nothing else of its params (neva/browser_shell/app/relaunch_event.cc), so a launch point
+ * that kept its address anywhere else opened Atlas on whatever it was showing. Its icon has to be a file: SAM takes anything
+ * that is not an absolute path as relative to Atlas's own folder (AppDescription::applyFolderPath),
+ * a data: or https: URL included. So the icon is downloaded first, by the platform's download
+ * manager, into ICON_DIR, and the launch point names that file. An app's launch point is
  *
- *     params.webApp = { id, scope, display, name }
+ *     params = { target: "atlas-webapp:" + start URL, webApp: { id, scope, display, name } }
  *
  * and a launch with that opens the app's pages without Atlas's toolbars, in a tab of their own, which
  * a later launch brings back rather than opening another (Chromeless.js does the window). browser_shell
  * gives Atlas one window, so an app is a tab of Atlas's card, not a card of its own.
+ *
+ * A first launch brings all of params. A relaunch brings only the target, so the marker says "an
+ * app's icon" and the rest is read back from SAM's own record of the launch point (listLaunchPoints):
+ * SAM stays the one list of installed apps, and removing the icon removes the app.
  *
  * Loaded after TabLayer.js and Chromeless.js, and inert on the WPE host, where "Add to Launcher" keeps
  * its own path (BrowserApp.addToLauncher). */
@@ -21,6 +30,26 @@ if (window.__atlasChromium) {
     var proto = enyo.BrowserApp.prototype;
     var DISPLAYS = { fullscreen: true, standalone: true, "minimal-ui": true, browser: true };
     var LAUNCH_POINT_SERVICE = "luna://com.webos.service.applicationmanager/";
+    // The download manager writes under /media/internal only; a dot folder stays out of the Photos
+    // and Files views. Should it ever fall back to its own folder, the name prefix still marks the
+    // file as ours (see gotDownloadHistory below).
+    var ICON_DIR = "/media/internal/.webapps/";
+    var ICON_PREFIX = "atlas-webapp-";
+    var ICON_TIMEOUT_MS = 20000;
+    // In front of an app's start URL in its launch point's target (see the top of this file), the way
+    // atlas-private: marks a private card's.
+    var APP_MARKER = "atlas-webapp:";
+
+    function isAppTarget(u) { return String(u || "").indexOf(APP_MARKER) === 0; }
+    function unmark(u) { return isAppTarget(u) ? String(u).substring(APP_MARKER.length) : String(u || ""); }
+
+    /* A stable file name per app (or page): the same app installed again reuses its icon's name. */
+    function iconFileName(inKey, inUrl) {
+        var h = 5381, k = String(inKey || "");
+        for (var i = 0; i < k.length; i++) { h = ((h * 33) ^ k.charCodeAt(i)) >>> 0; }
+        var m = /\.(png|jpe?g|webp|gif|ico|svg)(?:[?#]|$)/i.exec(String(inUrl || ""));
+        return ICON_PREFIX + h.toString(16) + "." + (m ? m[1].toLowerCase() : "png");
+    }
 
     // ---------------------------------------------------------------------------------------------
     // the manifest
@@ -126,7 +155,7 @@ if (window.__atlasChromium) {
      * strictly as a manifest: an address shown without Atlas's toolbars must be one of the app's own. */
     function appFromParams(inParams) {
         var p = inParams && inParams.webApp;
-        var url = parseUrl((inParams && (inParams.url || inParams.target)) || "");
+        var url = parseUrl(unmark((inParams && (inParams.target || inParams.url)) || ""));
         if (!p || typeof p !== "object" || !isWeb(url)) { return null; }
         var scope = parseUrl(String(p.scope || ""));
         if (!scope) { return null; }            // another origin's scope fails inScope below
@@ -141,7 +170,8 @@ if (window.__atlasChromium) {
         return app;
     }
 
-    window.AtlasWebApps = { pickIcon: pickIcon, appFromInfo: appFromInfo, appFromParams: appFromParams };
+    window.AtlasWebApps = { pickIcon: pickIcon, appFromInfo: appFromInfo, appFromParams: appFromParams,
+        iconFileName: iconFileName, ICON_DIR: ICON_DIR, APP_MARKER: APP_MARKER };
 
     // ---------------------------------------------------------------------------------------------
     // installing
@@ -149,6 +179,12 @@ if (window.__atlasChromium) {
     proto.kindComponents.push({
         name: "launchPointService", kind: enyo.PalmService, service: LAUNCH_POINT_SERVICE,
         method: "addLaunchPoint", onSuccess: "atlasLaunchPointAdded", onFailure: "atlasLaunchPointFailed"
+    }, {
+        name: "launchPointsService", kind: enyo.PalmService, service: LAUNCH_POINT_SERVICE,
+        method: "listLaunchPoints", onSuccess: "atlasGotLaunchPoints", onFailure: "atlasGotLaunchPoints"
+    }, {
+        name: "webAppIconService", kind: enyo.PalmService, service: window.ATLAS_DOWNLOAD_SERVICE,
+        method: "download", subscribe: true, onSuccess: "atlasIconStatus", onFailure: "atlasIconFailed"
     });
     for (var i = 0; i < proto.kindComponents.length; i++) {
         var kc = proto.kindComponents[i];
@@ -191,9 +227,11 @@ if (window.__atlasChromium) {
             self._atlasAsking = false;
             if (self.destroyed) { return; }
             var app = appFromInfo(info, pageUrl);
-            var favicon = b.createPageImages();
-            var icon = (info && (info.iconData || info.iconSrc)) || favicon.iconFile64 || "";
+            var favicon = b.createPageImages().iconFile64 || "";
+            // The dialog shows the picture the page drew; the launcher gets the file it came from.
+            var icon = (info && (info.iconData || info.iconSrc)) || favicon;
             self._atlasPendingApp = app;
+            self._atlasPendingIcon = (info && info.iconSrc) || favicon;
             var d = self.$.bookmarkDialog;
             d.setTitle(app ? app.name : ((info && info.title) || b.title || ""));
             d.setUrl(app ? app.startUrl : (b.url || pageUrl));
@@ -212,24 +250,71 @@ if (window.__atlasChromium) {
             .replace(/&#39;/g, "'").replace(/&amp;/g, "&");
     }
 
-    proto.atlasAddLaunchPoint = function (inTitle, inUrl, inIcons) {
+    proto.atlasAddLaunchPoint = function (inTitle, inUrl) {         // (BookmarkDialog also passes its icons: unused, see _atlasPendingIcon)
         var title = unescapeHtml(inTitle).trim();
         var url = unescapeHtml(inUrl).trim();
         var app = this._atlasPendingApp;
         this._atlasPendingApp = null;
-        var params = { url: url };
+        var params = { target: url };
         // An address edited out of the app's scope is a shortcut, not the app.
         if (app && window.AtlasChromeless && window.AtlasChromeless.inScope(app, url)) {
+            params.target = APP_MARKER + url;
             params.webApp = { id: app.id, scope: app.scope, display: app.display, name: title || app.name };
         }
-        var icon = (inIcons && inIcons.iconFile64) || "";
+        var iconUrl = this._atlasPendingIcon || "";
+        this._atlasPendingIcon = "";
         var req = { id: enyo.fetchAppId(), title: title || url, params: params };
-        if (icon) { req.icon = icon; }
         this._atlasAddingTitle = req.title;
-        this.$.launchPointService.call(req);
+        if (!/^https?:\/\//i.test(iconUrl) || !this.$.webAppIconService) {
+            this.$.launchPointService.call(req);        // nothing to fetch: SAM shows Atlas's icon
+            return;
+        }
+        var self = this, ticket = {};
+        this._atlasIconWait = { req: req, ticket: ticket };
+        this.$.webAppIconService.call({
+            target: iconUrl,
+            targetDir: ICON_DIR,
+            targetFilename: iconFileName(params.webApp ? params.webApp.id : url, iconUrl),
+            subscribe: true
+        });
+        setTimeout(function () { self.atlasIconDone(ticket, ""); }, ICON_TIMEOUT_MS);
     };
-    proto.atlasLaunchPointAdded = function () {
-        this.atlasLauncherBanner($L("Added to the launcher: ") + (this._atlasAddingTitle || ""));
+    /* The icon download's progress. Only its end matters: a file, or none. */
+    proto.atlasIconStatus = function (inSender, inResponse) {
+        var w = this._atlasIconWait, r = inResponse || {};
+        if (!w || !r.completed) { return; }
+        var ok = !r.aborted && !r.interrupted && (r.completionStatusCode === undefined || r.completionStatusCode == 200);
+        this.atlasIconDone(w.ticket, (ok && r.destPath && r.destFile) ? (r.destPath + r.destFile) : "");
+    };
+    proto.atlasIconFailed = function (inSender, inResponse) {
+        enyo.warn("[Atlas] launcher icon download failed: " + enyo.json.stringify(inResponse || {}));
+        if (this._atlasIconWait) { this.atlasIconDone(this._atlasIconWait.ticket, ""); }
+    };
+    proto.atlasIconDone = function (inTicket, inPath) {
+        var w = this._atlasIconWait;
+        if (!w || w.ticket !== inTicket) { return; }      // finished already (or a timeout after it)
+        this._atlasIconWait = null;
+        if (inPath && inPath.charAt(0) === "/") { w.req.icon = inPath; }
+        this.$.launchPointService.call(w.req);
+    };
+
+    /* Launcher icons are no downloads of the user's: keep them out of the Downloads list. */
+    var origHistory = proto.gotDownloadHistory;
+    proto.gotDownloadHistory = function (inSender, inResponse) {
+        var items = (inResponse && inResponse.items) || [], kept = [];
+        for (var i = 0; i < items.length; i++) {
+            var rec = null;
+            try { rec = enyo.json.parse(items[i].recordString); } catch (e) {}
+            if (rec && String(rec.destFile || "").indexOf(ICON_PREFIX) === 0) { continue; }
+            kept.push(items[i]);
+        }
+        if (inResponse) { inResponse.items = kept; }
+        return origHistory.apply(this, arguments);
+    };
+    /* The title is the answered call's own (enyo passes the request), not the last install's. */
+    proto.atlasLaunchPointAdded = function (inSender, inResponse, inRequest) {
+        var p = inRequest && inRequest.params;
+        this.atlasLauncherBanner($L("Added to the launcher: ") + ((p && p.title) || this._atlasAddingTitle || ""));
     };
     proto.atlasLaunchPointFailed = function (inSender, inResponse) {
         enyo.warn("[Atlas] addLaunchPoint failed: " + enyo.json.stringify(inResponse || {}));
@@ -254,8 +339,13 @@ if (window.__atlasChromium) {
     /* First launch: the first tab is the app's. BrowserApp.rendered loads the address itself. */
     var origRendered = proto.rendered;
     proto.rendered = function () {
-        var app = appFromParams(window.PalmSystem ? enyo.windowParams : null);
+        var p = window.PalmSystem ? enyo.windowParams : null;
+        var app = appFromParams(p);
         if (app && this.atlasTabs && this.atlasTabs[0]) { this.atlasTabs[0].webApp = app; }
+        // BrowserApp loads p.target || p.url; it must get the address, not the marker. An app whose
+        // details did not come with it still opens, as a page.
+        if (p && isAppTarget(p.target)) { p.target = unmark(p.target); }
+        if (p && isAppTarget(p.url)) { p.url = unmark(p.url); }
         var r = origRendered.apply(this, arguments);
         if (app) { this.atlasApplyChromeless(); }
         return r;
@@ -265,8 +355,39 @@ if (window.__atlasChromium) {
      * it was; else the empty tab on screen; else a new tab. */
     var origRelaunch = proto.applicationRelaunchHandler;
     proto.applicationRelaunchHandler = function () {
-        var app = appFromParams(enyo.windowParams || {});
+        var p = enyo.windowParams || {};
+        var target = p.target || p.url || "";
+        var app = appFromParams(p);
+        if (!app && isAppTarget(target)) {
+            // Only the target came (see the top of this file): ask SAM which app it is.
+            this._atlasAppLookup = target;
+            this.$.launchPointsService.call({});
+            return true;
+        }
         if (!app) { return origRelaunch.apply(this, arguments); }
+        this.atlasOpenWebApp(app);
+        return true;
+    };
+    /* SAM's answer: the launch point whose target this is. Without one (removed meanwhile, or SAM
+     * would not say), the address still opens, as an ordinary page. */
+    proto.atlasGotLaunchPoints = function (inSender, inResponse) {
+        // With no lookup pending, target is null: nothing matches it and nothing opens.
+        var target = this._atlasAppLookup;
+        this._atlasAppLookup = null;
+        var lps = (inResponse && inResponse.launchPoints) || [], app = null;
+        var me = enyo.fetchAppId();
+        for (var i = 0; i < lps.length && !app; i++) {
+            var lp = lps[i];
+            if (lp && lp.id === me && lp.params && lp.params.target === target) { app = appFromParams(lp.params); }
+        }
+        if (app) {
+            this.atlasOpenWebApp(app);
+            return;
+        }
+        var url = unmark(target);
+        if (/^https?:/i.test(url)) { this.atlasOpenTab({ target: url }); }
+    };
+    proto.atlasOpenWebApp = function (app) {
         var index = this.atlasWebAppTabIndex(app);
         if (index >= 0) {
             var tab = this.atlasTabs[index];
@@ -275,7 +396,7 @@ if (window.__atlasChromium) {
             else { this.atlasSelectIndex(index); }
             var v = this.atlasView(tab);
             if (v && !v.url) { v.setUrl(app.startUrl); }
-            return true;
+            return;
         }
         var active = this.atlasActiveTab(), view = this.atlasActiveView();
         if (active && view && !view.url && !(view.$ && view.$.view && /^private/.test(view.$.view.identifier || ""))) {
@@ -288,7 +409,6 @@ if (window.__atlasChromium) {
             if (t) { t.webApp = app; }
         }
         this.atlasApplyChromeless();
-        return true;
     };
 })();
 }

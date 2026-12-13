@@ -1228,10 +1228,12 @@ enyo.kind({
 
     /* atlas-simple: / atlas-private: are WPE backend markers (viewport-only rendering, private mode).
      * Chromium handles both natively — simple mode is meaningless and private is a partition — so the
-     * markers are stripped rather than sent to the engine. */
+     * markers are stripped rather than sent to the engine. atlas-webapp: marks an installed web app's
+     * launcher target (WebApps.js); should one ever get this far, it is only an address too. */
     stripMarkers: function (inUrl) {
         var u = String(inUrl || "");
-        while (u.indexOf("atlas-private:") === 0 || u.indexOf("atlas-simple:") === 0) {
+        while (u.indexOf("atlas-private:") === 0 || u.indexOf("atlas-simple:") === 0 ||
+               u.indexOf("atlas-webapp:") === 0) {
             u = u.substring(u.indexOf(":") + 1);
         }
         return u;

@@ -168,7 +168,7 @@ if (window.__atlasChromium) {
     // ---------------------------------------------------------------------------------------------
     // Preferences: the default
     // ---------------------------------------------------------------------------------------------
-    var prefsProto = window.Preferences && Preferences.prototype;
+    var prefsProto = window.Preferences && window.Preferences.prototype;
     var box = null;
     (function walk(list) {
         for (var i = 0; list && i < list.length && !box; i++) {
